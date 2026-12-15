@@ -3,9 +3,7 @@ const CELL_EMPTY = 0;
 const CELL_RED = 1;
 const CELL_BLUE = 2;
 
-// Backtracking attempts before giving up on puzzle generation.
-const MAX_ATTEMPTS = 1000;
-let generationAttemptLog = [];
+const VIOLATION_WARNING_DELAY = 450;
 
 function storageAvailable() {
   try {
@@ -205,10 +203,7 @@ function saveStats(stats) {
 function startTimer() {
   // Always clear any pending timer/feedback before starting fresh.
   stopTimer();
-  if (gameState.feedbackTimeout) {
-    clearTimeout(gameState.feedbackTimeout);
-    gameState.feedbackTimeout = null;
-  }
+  clearViolationWarning();
 
   gameState.timerInterval = setInterval(() => {
     const elapsed = Date.now() - gameState.startTime;
@@ -223,6 +218,13 @@ function stopTimer() {
   if (gameState.timerInterval) {
     clearInterval(gameState.timerInterval);
     gameState.timerInterval = null;
+  }
+
+  function clearViolationWarning() {
+    if (gameState.feedbackTimeout) {
+      clearTimeout(gameState.feedbackTimeout);
+      gameState.feedbackTimeout = null;
+    }
   }
 }
 
@@ -351,84 +353,38 @@ function checkViolations(grid, size) {
 }
 
 function generateCompleteGrid(size) {
-  const board = Array(size).fill(0).map(() => Array(size).fill(CELL_EMPTY));
-  const target = size / 2;
+  const pattern = Array.from({ length: size }, (_, index) => {
+    if (index < 2) return CELL_RED;
+    if (index < 4) return CELL_BLUE;
+    return index % 2 === 0 ? CELL_RED : CELL_BLUE;
+  });
+  const baseBoard = Array.from({ length: size }, (_, row) =>
+    Array.from({ length: size }, (_, column) =>
+      pattern[(column - row + size) % pattern.length]
+    )
+  );
+  let board = baseBoard.map((row) => row.slice());
 
-  function isValidPlacement(r, c, value) {
-    if (c >= 2 && value !== CELL_EMPTY && value === board[r][c - 1] && value === board[r][c - 2]) return false;
-    if (r >= 2 && value !== CELL_EMPTY && value === board[r - 1][c] && value === board[r - 2][c]) return false;
-
-    const row = board[r];
-    const col = board.map((rowValues) => rowValues[c]);
-    const rowFilled = row.every((cell) => cell !== CELL_EMPTY);
-    const colFilled = col.every((cell) => cell !== CELL_EMPTY);
-
-    if (rowFilled) {
-      const red = row.filter((cell) => cell === CELL_RED).length;
-      const blue = row.filter((cell) => cell === CELL_BLUE).length;
-      if (red !== target || blue !== target) return false;
-      for (let otherR = 0; otherR < r; otherR++) {
-        if (board[otherR].join('') === row.join('')) return false;
-      }
-    }
-
-    if (colFilled) {
-      const red = col.filter((cell) => cell === CELL_RED).length;
-      const blue = col.filter((cell) => cell === CELL_BLUE).length;
-      if (red !== target || blue !== target) return false;
-      for (let otherC = 0; otherC < c; otherC++) {
-        const otherCol = board.map((rowValues) => rowValues[otherC]);
-        if (otherCol.join('') === col.join('')) return false;
-      }
-    }
-
-    return true;
+  if (Math.random() < 0.5) board.reverse();
+  if (Math.random() < 0.5) board = board.map((row) => row.slice().reverse());
+  if (Math.random() < 0.5) {
+    board = board[0].map((_, column) => board.map((row) => row[column]));
+  }
+  if (Math.random() < 0.5) {
+    board = board.map((row) => row.map((value) =>
+      value === CELL_RED ? CELL_BLUE : CELL_RED
+    ));
   }
 
-  function fill(r, c) {
-    if (r === size) return true;
-    const nextR = c === size - 1 ? r + 1 : r;
-    const nextC = c === size - 1 ? 0 : c + 1;
-
-    const values = [CELL_RED, CELL_BLUE];
-    if (Math.random() < 0.5) values.reverse();
-
-    for (const value of values) {
-      board[r][c] = value;
-      if (isValidPlacement(r, c, value) && fill(nextR, nextC)) {
-        return true;
-      }
-      board[r][c] = CELL_EMPTY;
-    }
-
-    return false;
-  }
-
-  for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
-    for (let r = 0; r < size; r++) {
-      for (let c = 0; c < size; c++) {
-        board[r][c] = CELL_EMPTY;
-      }
-    }
-
-    if (fill(0, 0)) {
-      generationAttemptLog = [];
-      return board.map((row) => row.slice());
-    }
-  }
-
-  console.warn(`generateCompleteGrid failed after ${MAX_ATTEMPTS} attempts for size ${size}`);
-  generationAttemptLog.push(`failed size ${size} after ${MAX_ATTEMPTS} attempts`);
-  return null;
+  return checkViolations(board, size).hasViolations
+    ? baseBoard
+    : board;
 }
 
 function generatePuzzle() {
   // Clear any active timer/feedback so repeated generation never leaks callbacks.
   stopTimer();
-  if (gameState.feedbackTimeout) {
-    clearTimeout(gameState.feedbackTimeout);
-    gameState.feedbackTimeout = null;
-  }
+  clearViolationWarning();
 
   initGameState();
   gameState.startTime = Date.now();
@@ -491,18 +447,35 @@ function updateGame() {
   gameState.isSolved = gameState.grid.every((row) => row.every((cell) => cell !== CELL_EMPTY)) && !hasViolations;
 
   if (hasViolations) {
-    renderGrid();
-    const statusEl = document.getElementById('status-message');
-    statusEl.textContent = translations[gameState.currentLanguage].violationMessage;
-    statusEl.className = 'status-message warning';
-    statusEl.classList.remove('hidden');
-    const live = document.getElementById('sr-live');
-    if (live) live.textContent = translations[gameState.currentLanguage].violationMessage;
+    updateGridState();
+    scheduleViolationWarning();
   } else {
-    renderGrid();
+    clearViolationWarning();
+    updateGridState();
     updateStatus();
   }
   updateHintsDisplay();
+}
+
+function scheduleViolationWarning() {
+  if (gameState.feedbackTimeout) {
+    clearTimeout(gameState.feedbackTimeout);
+  }
+
+  const statusEl = document.getElementById('status-message');
+  statusEl.classList.add('hidden');
+
+  gameState.feedbackTimeout = setTimeout(() => {
+    if (!gameState.hasViolations) return;
+
+    const message = translations[gameState.currentLanguage].violationMessage;
+    statusEl.textContent = message;
+    statusEl.className = 'status-message warning';
+    statusEl.classList.remove('hidden');
+    const live = document.getElementById('sr-live');
+    if (live) live.textContent = message;
+    gameState.feedbackTimeout = null;
+  }, VIOLATION_WARNING_DELAY);
 }
 
 function recordMove(r, c, oldValue, newValue) {
@@ -513,15 +486,12 @@ function recordMove(r, c, oldValue, newValue) {
 
 function resetGame() {
   stopTimer();
-  if (gameState.feedbackTimeout) {
-    clearTimeout(gameState.feedbackTimeout);
-    gameState.feedbackTimeout = null;
-  }
+  clearViolationWarning();
 
   if (gameState.initialGrid.length === 0) return;
   gameState.grid = gameState.initialGrid.map((row) => row.slice());
   gameState.moveHistory = [];
-  gameState.selectedCell = null;
+  gameState.selectedCell = { r: 0, c: 0 };
   gameState.hasViolations = false;
   gameState.isSolved = false;
   gameState.startTime = Date.now();
@@ -603,7 +573,7 @@ function handleCellClick(r, c) {
 
   const previousValue = gameState.grid[r][c];
   const nextValue = (previousValue + 1) % 3;
-  gameState.selectedCell = { r, c };
+  setSelectedCell(r, c);
   recordMove(r, c, previousValue, nextValue);
   gameState.grid[r][c] = nextValue;
   updateGame();
@@ -616,14 +586,81 @@ function undoLastMove() {
   if (gameState.initialGrid[last.r][last.c] !== CELL_EMPTY) return;
 
   gameState.grid[last.r][last.c] = last.oldValue;
-  gameState.selectedCell = { r: last.r, c: last.c };
+  setSelectedCell(last.r, last.c);
   updateGame();
+}
+
+function setSelectedCell(r, c, moveFocus = false) {
+  const previousCell = gameState.selectedCell;
+  gameState.selectedCell = { r, c };
+
+  if (previousCell) {
+    const previousEl = document.getElementById(`cell-${previousCell.r}-${previousCell.c}`);
+    if (previousEl) {
+      previousEl.classList.remove('selected');
+      previousEl.setAttribute('tabindex', '-1');
+    }
+  }
+
+  const selectedEl = document.getElementById(`cell-${r}-${c}`);
+  if (selectedEl) {
+    selectedEl.classList.add('selected');
+    selectedEl.setAttribute('tabindex', '0');
+    if (moveFocus) selectedEl.focus();
+  }
+}
+
+function updateCellState(cell, r, c) {
+  const value = gameState.grid[r][c];
+  const locked = gameState.initialGrid[r][c] !== CELL_EMPTY;
+  const valueName = value === CELL_RED ? 'Red' : value === CELL_BLUE ? 'Blue' : 'Empty';
+  const isSelected = gameState.selectedCell?.r === r && gameState.selectedCell?.c === c;
+  const hasViolation = gameState.violations.rows[r]
+    || gameState.violations.cols[c]
+    || gameState.violations.cells[r][c];
+
+  cell.setAttribute('aria-pressed', value === CELL_EMPTY ? 'false' : 'true');
+  cell.setAttribute('aria-label', `Row ${r + 1}, Column ${c + 1}, ${valueName}${locked ? ', Locked' : ''}`);
+  cell.setAttribute('tabindex', isSelected ? '0' : '-1');
+  cell.classList.toggle('locked', locked);
+  cell.classList.toggle('selected', isSelected);
+  cell.classList.toggle('violation', hasViolation);
+
+  const circle = cell.querySelector('.circle');
+  if (value === CELL_EMPTY) {
+    if (circle) circle.remove();
+    return;
+  }
+
+  if (circle) {
+    circle.className = `circle ${value === CELL_RED ? 'red' : 'blue'}`;
+  } else {
+    const newCircle = document.createElement('div');
+    newCircle.className = `circle ${value === CELL_RED ? 'red' : 'blue'}`;
+    cell.appendChild(newCircle);
+  }
+}
+
+function updateGridState() {
+  const gridEl = document.getElementById('game-grid');
+  if (!gridEl) return;
+
+  for (let r = 0; r < gameState.size; r++) {
+    for (let c = 0; c < gameState.size; c++) {
+      const cell = gridEl.children[r * gameState.size + c];
+      if (cell) updateCellState(cell, r, c);
+    }
+  }
 }
 
 function renderGrid() {
   const gridEl = document.getElementById('game-grid');
   gridEl.innerHTML = '';
   gridEl.style.gridTemplateColumns = `repeat(${gameState.size}, var(--cell-size))`;
+
+  if (!gameState.selectedCell) {
+    gameState.selectedCell = { r: 0, c: 0 };
+  }
 
   for (let r = 0; r < gameState.size; r++) {
     for (let c = 0; c < gameState.size; c++) {
@@ -632,47 +669,11 @@ function renderGrid() {
       cell.id = `cell-${r}-${c}`;
       cell.setAttribute('data-row', String(r));
       cell.setAttribute('data-col', String(c));
-      cell.setAttribute('tabindex', '0');
       cell.setAttribute('role', 'button');
-      const value = gameState.grid[r][c];
-      cell.setAttribute('aria-pressed', value === CELL_EMPTY ? 'false' : 'true');
-
-      const locked = gameState.initialGrid[r][c] !== CELL_EMPTY;
-      const valueName = value === CELL_RED ? 'Red' : value === CELL_BLUE ? 'Blue' : 'Empty';
-      let label = `Row ${r + 1}, Column ${c + 1}, ${valueName}`;
-      if (locked) label += ', Locked';
-      cell.setAttribute('aria-label', label);
-
-      if (locked) {
-        cell.classList.add('locked');
-      }
-
-      if (gameState.selectedCell && gameState.selectedCell.r === r && gameState.selectedCell.c === c) {
-        cell.classList.add('selected');
-      }
-
-      if (gameState.violations.rows[r] || gameState.violations.cols[c] || gameState.violations.cells[r][c]) {
-        cell.classList.add('violation');
-      }
-
-      if (value === CELL_RED) {
-        const circle = document.createElement('div');
-        circle.className = 'circle red';
-        cell.appendChild(circle);
-      } else if (value === CELL_BLUE) {
-        const circle = document.createElement('div');
-        circle.className = 'circle blue';
-        cell.appendChild(circle);
-      }
 
       cell.addEventListener('click', () => handleCellClick(r, c));
-      cell.addEventListener('keydown', (event) => {
-        if (event.key === 'Enter' || event.key === ' ') {
-          event.preventDefault();
-          handleCellClick(r, c);
-        }
-      });
       gridEl.appendChild(cell);
+      updateCellState(cell, r, c);
     }
   }
 }
@@ -777,7 +778,7 @@ function setupEventListeners() {
       }
     }
     updateLanguageUI();
-    renderGrid();
+    updateGridState();
   });
 
   document.getElementById('puzzle-size').addEventListener('change', (event) => {
@@ -815,7 +816,9 @@ function setupEventListeners() {
 
   document.addEventListener('keydown', (event) => {
     const activeElement = document.activeElement;
-    if (activeElement && activeElement.tagName === 'SELECT') return;
+    if (activeElement && (activeElement.tagName === 'SELECT' || activeElement.tagName === 'BUTTON')) {
+      if (!(event.ctrlKey || event.metaKey) || event.key.toLowerCase() !== 'z') return;
+    }
 
     if (!gameState.selectedCell) {
       gameState.selectedCell = { r: 0, c: 0 };
@@ -827,26 +830,23 @@ function setupEventListeners() {
     switch (event.key) {
       case 'ArrowUp':
         event.preventDefault();
-        gameState.selectedCell = { r: (r - 1 + size) % size, c };
-        renderGrid();
+        setSelectedCell((r - 1 + size) % size, c, true);
         break;
       case 'ArrowDown':
         event.preventDefault();
-        gameState.selectedCell = { r: (r + 1) % size, c };
-        renderGrid();
+        setSelectedCell((r + 1) % size, c, true);
         break;
       case 'ArrowLeft':
         event.preventDefault();
-        gameState.selectedCell = { r, c: (c - 1 + size) % size };
-        renderGrid();
+        setSelectedCell(r, (c - 1 + size) % size, true);
         break;
       case 'ArrowRight':
         event.preventDefault();
-        gameState.selectedCell = { r, c: (c + 1) % size };
-        renderGrid();
+        setSelectedCell(r, (c + 1) % size, true);
         break;
       case 'Enter':
       case ' ':
+        if (!activeElement?.classList.contains('cell')) return;
         event.preventDefault();
         if (gameState.initialGrid[r] && gameState.initialGrid[r][c] === CELL_EMPTY) {
           handleCellClick(r, c);
